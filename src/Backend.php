@@ -23,7 +23,7 @@ class Backend extends Credentials implements Api\Json\PushBackend
 	protected $url;
 
 	/**
-	 * After how many failed attempts, stop trying
+	 * After how many failed attempts, stop trying (default, see maxFailedAttempts())
 	 */
 	const MAX_FAILED_ATTEMPTS = 3;
 	/**
@@ -31,6 +31,46 @@ class Backend extends Credentials implements Api\Json\PushBackend
 	 */
 	const MIN_BACKOFF_TIME = 60;
 	const MAX_BACKOFF_TIME = 3600;
+
+	/**
+	 * Error of the last failed attempt to reach the push server, for logFailedAttempt()
+	 *
+	 * @var ?string
+	 */
+	protected static $lastError;
+
+	/**
+	 * Effective max-failed-attempts threshold: an admin-configured one (Site Configuration's
+	 * custom/free-form config, read like eg. $GLOBALS['egw_info']['server']['nm_filter_validation'])
+	 * takes precedence over MAX_FAILED_ATTEMPTS
+	 *
+	 * @return int
+	 */
+	public static function maxFailedAttempts() : int
+	{
+		$configured = $GLOBALS['egw_info']['server']['push_max_failed_attempts'] ?? '';
+		return $configured !== '' ? (int)$configured : self::MAX_FAILED_ATTEMPTS;
+	}
+
+	/**
+	 * Log details of a failed attempt to reach the push server
+	 *
+	 * Only once an admin explicitly configured push_max_failed_attempts (used as the opt-in
+	 * signal: otherwise a single misbehaving client could spam the log for every install)
+	 *
+	 * @param string $error
+	 */
+	protected function logFailedAttempt(string $error) : void
+	{
+		if (($GLOBALS['egw_info']['server']['push_max_failed_attempts'] ?? '') === '')
+		{
+			return;
+		}
+		error_log(__METHOD__.'() url='.$this->url.
+			', user='.($GLOBALS['egw_info']['user']['account_lid'] ?? '(unknown)').
+			', ip='.($_SERVER['REMOTE_ADDR'] ?? '(unknown)').
+			', error='.$error);
+	}
 
 	/**
 	 * Constructor
@@ -52,7 +92,7 @@ class Backend extends Credentials implements Api\Json\PushBackend
 		}
 		// stopping cli with default URL "/egroupware" and endless Travis logs because of http:///egroupware/ url not reachable
 		if (substr($this->url, 0, 8) === 'http:///' ||
-			($n=self::failedAttempts()) > self::MAX_FAILED_ATTEMPTS)
+			($n=self::failedAttempts()) > self::maxFailedAttempts())
 		{
 			throw new Api\Exception\NotFound("Stopped trying to connect to push server $this->url".
 				(isset($n) ? " after $n failed attempts!" : "!"));
@@ -62,8 +102,9 @@ class Backend extends Credentials implements Api\Json\PushBackend
 	/**
 	 * Return or increment failed attempts
 	 *
-	 * If the failed attempts exceed MAX_FAILED_ATTEMPTS=3, we stop trying to talk to push server for
-	 * a exponential increased (doubled) time between MIN_BACKOFF_TIME=60 and MAX_BACKOFF_TIME=3600.
+	 * If the failed attempts exceed maxFailedAttempts() (default MAX_FAILED_ATTEMPTS=3), we stop
+	 * trying to talk to push server for a exponential increased (doubled) time between
+	 * MIN_BACKOFF_TIME=60 and MAX_BACKOFF_TIME=3600.
 	 *
 	 * @param ?int $incr =null
 	 * @return int number of failed attempts
@@ -81,7 +122,7 @@ class Backend extends Credentials implements Api\Json\PushBackend
 			if (($failed_attempts += $incr) < 0) $failed_attempts = 0;
 
 			Api\Cache::setInstance(__CLASS__, 'failed-attempts', $failed_attempts,
-				self::backoffTime($failed_attempts > self::MAX_FAILED_ATTEMPTS ? true : ($failed_attempts ? null : false)));
+				self::backoffTime($failed_attempts > self::maxFailedAttempts() ? true : ($failed_attempts ? null : false)));
 		}
 		return $failed_attempts;
 	}
@@ -158,6 +199,7 @@ class Backend extends Credentials implements Api\Json\PushBackend
 		}
 		// not try again for 1h
 		self::failedAttempts(1);
+		$this->logFailedAttempt(self::$lastError ?? 'push server did not return a successful response');
 
 		// send it now via the fallback method, if notifications installed and enabled for the user
 		if (!empty($GLOBALS['egw_info']['user']['apps']['notifications']))
@@ -186,6 +228,7 @@ class Backend extends Credentials implements Api\Json\PushBackend
 		}
 		// not try again for 1h
 		self::failedAttempts(1);
+		$this->logFailedAttempt(self::$lastError ?? 'push server did not return a successful response');
 
 		// send it now via the fallback method
 		$fallback = new notifications_push();
@@ -210,10 +253,16 @@ class Backend extends Credentials implements Api\Json\PushBackend
 		$addr .= isset($parts['port']) ? (int)$parts['port'] : ($parts['scheme'] == 'https' ? 443 : 80);
 		if (!isset($context)) $context = stream_context_create ();
 		$errno = $errstr = null;
-		if (!($sock = stream_socket_client($addr, $errno, $errstr, $timeout,
+		// $errstr/$errno are for the TCP connect itself - a TLS handshake/certificate failure (eg.
+		// a peer-name mismatch) happens one layer up and is only reported via a PHP warning, hence
+		// the explicit error_get_last() fallback below
+		error_clear_last();
+		if (!($sock = @stream_socket_client($addr, $errno, $errstr, $timeout,
 			$timeout ? STREAM_CLIENT_CONNECT : STREAM_CLIENT_ASYNC_CONNECTC, $context)))
 		{
-			error_log(__METHOD__."('$url', ...) stream_socket_client('$addr', ...) $errstr ($errno)");
+			self::$lastError = $errstr !== null && $errstr !== '' ? "$errstr ($errno)" :
+				(error_get_last()['message'] ?? 'unknown connection error');
+			error_log(__METHOD__."('$url', ...) stream_socket_client('$addr', ...) ".self::$lastError);
 			return false;
 		}
 		$request = $method.' '.$parts['path'].(empty($parts['query'])?'':'?'.$parts['query'])." HTTP/1.1\r\n".
@@ -247,7 +296,8 @@ class Backend extends Credentials implements Api\Json\PushBackend
 		{
 			if (($n = fwrite($sock, substr($data, $written))) === false || $n === 0)
 			{
-				error_log(__METHOD__."('$url', ...) error sending request (wrote $written of $len bytes)!");
+				self::$lastError = "error sending request (wrote $written of $len bytes)";
+				error_log(__METHOD__."('$url', ...) ".self::$lastError."!");
 				fclose($sock);
 				return false;
 			}
