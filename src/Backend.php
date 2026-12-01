@@ -41,7 +41,7 @@ class Backend extends Credentials implements Api\Json\PushBackend
 
 	/**
 	 * Effective max-failed-attempts threshold: an admin-configured one (Site Configuration's
-	 * custom/free-form config, read like eg. $GLOBALS['egw_info']['server']['nm_filter_validation'])
+	 * custom/free-form config "push_max_failed_attempts", read from $GLOBALS['egw_info']['server'])
 	 * takes precedence over MAX_FAILED_ATTEMPTS
 	 *
 	 * @return int
