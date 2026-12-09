@@ -29,7 +29,8 @@ class Files implements Backend
 	function __construct($id, $path=null)
 	{
 		$this->id = $id;
-		$this->path = $path;
+		// same default as the Memcached/Redis backends - Session::__construct() no longer applies it for us
+		$this->path = $path ?? ini_get('session.save_path');
 	}
 
 	/**
